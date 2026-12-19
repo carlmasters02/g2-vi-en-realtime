@@ -1,12 +1,6 @@
-// Session transcript: timestamped bilingual entries, persisted continuously.
-//
-// stt.ts accumulates both languages delta-by-delta and calls addEntry once per
-// utterance, so `vi` and `en` are a matched pair rather than a token pair.
-//
-// Entries are mirrored to sessionStorage as they arrive rather than written on
-// exit. Exit events on this platform are unreliable — a crash or a Bluetooth
-// drop may fire ABNORMAL_EXIT_EVENT or nothing at all — so a save-on-exit
-// design loses the session it was meant to protect.
+// The two append-only streams have timing metadata but no shared utterance
+// ID. Group nearby text for reading without assuming a sentence correspondence.
+import type { Language } from './stt.ts'
 
 export interface TranscriptEntry {
   /** Vietnamese source, as transcribed. */
@@ -69,28 +63,42 @@ function restore(): void {
 
 restore()
 
-export function addEntry(vi: string, en: string): void {
-  entries.push({ vi, en, elapsedMs: Date.now() - startedAt })
+let persistTimer: ReturnType<typeof setTimeout> | undefined
+
+export function flushStorage() {
+  clearTimeout(persistTimer)
+  persistTimer = undefined
   persist()
-  syncUi()
+}
+
+export function startTranscriptInterval() {
+  const offset = Date.now() - startedAt
+  const first = entries.length
+  const current: Partial<Record<Language, TranscriptEntry>> = {}
+  return (language: Language, delta: string, elapsedMs: number) => {
+    // Cross a ten-second boundary only between words. Timing can repeat,
+    // arrive late, or be absent. Preserve the exact order within each track.
+    const stamp = offset + Math.floor(elapsedMs / 10000) * 10000
+    let block = current[language]
+    if (!block || (stamp > block.elapsedMs && (/\s$/u.test(block[language]) || /^\s/u.test(delta)))) {
+      let index = entries.length
+      while (index > first && entries[index - 1].elapsedMs > stamp) index--
+      if (index > first && entries[index - 1].elapsedMs === stamp) {
+        block = entries[index - 1]
+      } else {
+        block = { vi: '', en: '', elapsedMs: stamp }
+        entries.splice(index, 0, block)
+        syncUi()
+      }
+      current[language] = block
+    }
+    block[language] += delta
+    if (persistTimer === undefined) persistTimer = setTimeout(flushStorage, 500)
+  }
 }
 
 export function getEntries(): readonly TranscriptEntry[] {
   return entries
-}
-
-export function clearEntries(): void {
-  entries = []
-  persist()
-  syncUi()
-}
-
-/** Starts a new session: clears entries and restarts the elapsed-time clock. */
-export function resetSession(): void {
-  startedAt = Date.now()
-  entries = []
-  persist()
-  syncUi()
 }
 
 // ── formatting ───────────────────────────────────────────────────────────────
@@ -107,7 +115,7 @@ export function buildTranscript(): string {
   const header = [
     'Vietnamese → English transcript',
     `Session started: ${new Date(startedAt).toLocaleString()}`,
-    `Entries: ${entries.length}`,
+    'Approximate time blocks. Source and translation can arrive at different times.',
     '',
     DIVIDER,
     '',
@@ -115,7 +123,7 @@ export function buildTranscript(): string {
   ].join('\n')
 
   const body = entries
-    .map(e => `[${formatElapsed(e.elapsedMs)}]\nVI: ${e.vi}\nEN: ${e.en}`)
+    .map(e => `[${formatElapsed(e.elapsedMs)}]\nVI: ${e.vi.trim()}\nEN: ${e.en.trim()}`)
     .join('\n\n')
 
   return `${header}${body}\n`
@@ -165,8 +173,8 @@ async function save(): Promise<void> {
       await navigator.share({ files: [file], title: 'Transcript' })
       return
     }
-  } catch {
-    // Dismissing the share sheet rejects; fall through to the next route.
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') return
   }
 
   // 2. Clipboard.
@@ -213,6 +221,7 @@ export function installTranscriptUi(): void {
 
   countEl = count
   saveEl = button
+  window.addEventListener('pagehide', flushStorage)
   syncUi()
 }
 
@@ -220,7 +229,7 @@ function injectStyles(): void {
   // Matches ui.ts: ER brand dark surfaces #232323 / #2E2E2E / #3E3E3E,
   // OS green #3CFA44 for the action.
   const css = `
-    .panel { padding-bottom: 88px; }
+    .panel { padding-bottom: calc(88px + env(safe-area-inset-bottom)); }
     .transcript-bar { position: fixed; left: 0; right: 0; bottom: 0;
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       box-sizing: border-box; padding: 12px 24px calc(12px + env(safe-area-inset-bottom));

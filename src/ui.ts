@@ -1,69 +1,124 @@
-type Status = 'connecting' | 'listening' | 'paused' | 'error'
+import type { Noise, Language } from './asr/stt.ts'
+import { getEntries } from './asr/transcript.ts'
 
-let statusEl: HTMLDivElement
-let finalEl: HTMLSpanElement
-let interimEl: HTMLSpanElement
+type Status = 'connecting' | 'listening' | 'paused' | 'error'
 
 export function mountUi() {
   const app = document.querySelector<HTMLDivElement>('#app')!
   app.innerHTML = `
     <main class="panel">
       <header>
-        <h1>ASR Demo</h1>
-        <div id="status" class="status status-connecting">Connecting…</div>
+        <h1>Vietnamese → English</h1>
+        <div id="status" role="status" class="connecting">Connecting…</div>
       </header>
-      <section class="transcript" aria-live="polite">
-        <span id="final"></span><span id="interim" class="interim"></span>
-      </section>
-      <footer>Tap the glasses temple to pause · double-tap to exit.</footer>
-    </main>
-  `
-  statusEl = app.querySelector<HTMLDivElement>('#status')!
-  finalEl = app.querySelector<HTMLSpanElement>('#final')!
-  interimEl = app.querySelector<HTMLSpanElement>('#interim')!
-  injectStyles()
-}
-
-export function setStatus(kind: Status, text: string) {
-  if (!statusEl) return
-  statusEl.className = `status status-${kind}`
-  statusEl.textContent = text
-}
-
-export function setTranscript(finalText: string, interimText: string) {
-  if (!finalEl) return
-  finalEl.textContent = finalText
-  interimEl.textContent = interimText
-}
-
-function injectStyles() {
-  // ER brand dark-theme surfaces: #232323 / #2E2E2E / #3E3E3E.
-  // ER OS green (#3CFA44) + signal red (#FF453A) for state chips.
-  const css = `
-    :root { color-scheme: dark; }
-    html, body { margin: 0; height: 100%; background: #232323; color: #E5E5E5;
-      font: 16px/1.4 -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
-      touch-action: manipulation; -webkit-text-size-adjust: 100%;
-      overscroll-behavior: none; }
-    #app { display: flex; height: 100%; }
-    .panel { display: flex; flex-direction: column; gap: 16px;
-      width: 100%; max-width: 640px; margin: 0 auto; padding: 24px; box-sizing: border-box; }
-    header { display: flex; align-items: center; justify-content: space-between; }
-    h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
-    .status { font-size: 12px; padding: 4px 10px; border-radius: 999px;
-      border: 1px solid transparent; letter-spacing: 0.04em; text-transform: uppercase; }
-    .status-connecting { color: #A7A7A7; border-color: #3E3E3E; }
-    .status-listening  { color: #3CFA44; border-color: #3CFA44; background: rgba(60,250,68,0.08); }
-    .status-paused     { color: #E5E5E5; border-color: #7B7B7B; background: rgba(229,229,229,0.06); }
-    .status-error      { color: #FF453A; border-color: #FF453A; background: rgba(255,69,58,0.08); }
-    .transcript { flex: 1; overflow: auto; background: #2E2E2E; border: 1px solid #3E3E3E;
-      color: #E5E5E5;
-      border-radius: 12px; padding: 20px; font-size: 18px; line-height: 1.5;
-      min-height: 180px; white-space: pre-wrap; word-break: break-word; }
-    .interim { color: #919191; }
-    footer { font-size: 12px; color: #7B7B7B; text-align: center; }
-  `
+      <form hidden>
+        <label>Relay key
+          <input type="password" required autocomplete="off" spellcheck="false">
+        </label>
+        <button type="submit">Connect</button>
+        <small>Use your Worker relay secret, never an OpenAI key. Kept in memory until you leave.</small>
+      </form>
+      <section id="en" lang="en" aria-label="English translation"></section>
+      <details open>
+        <summary>Source transcript</summary>
+        <section id="vi" lang="vi"></section>
+      </details>
+      <div id="signal" role="status"></div>
+      <div id="warning" role="alert"></div>
+      <footer>
+        <label>Noise reduction
+          <select id="noise">
+            <option value="far_field">Across the table</option>
+            <option value="near_field">Close speaker</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <button type="button" id="toggle" disabled>Pause</button>
+      </footer>
+      <small>Pause to change noise reduction. Double-tap the temple to exit.</small>
+    </main>`
+  const status = app.querySelector<HTMLElement>('#status')!
+  const toggle = app.querySelector<HTMLButtonElement>('#toggle')!
+  const noise = app.querySelector<HTMLSelectElement>('#noise')!
+  const signal = app.querySelector<HTMLElement>('#signal')!
+  const form = app.querySelector('form')!
+  const input = form.querySelector('input')!
+  const warning = app.querySelector<HTMLElement>('#warning')!
+  const text = { vi: app.querySelector<HTMLElement>('#vi')!, en: app.querySelector<HTMLElement>('#en')! }
   const style = document.createElement('style')
-  style.textContent = css
+  style.textContent = `
+    :root { color-scheme:dark; background:#232323; color:#eee;
+      font:16px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif; }
+    .panel { display:flex; flex-direction:column; gap:12px; height:100%; width:100%;
+      max-width:640px; margin:auto; padding:20px; box-sizing:border-box; }
+    #app { height:100%; }
+    h1 { font-size:19px; margin:0 0 4px; }
+    #status, small, summary, label { font-size:13px; color:#bfbfbf; }
+    #status.listening { color:#79f887; }
+    #status.error, #warning { color:#ff918a; overflow-wrap:anywhere; }
+    #signal:empty, #warning:empty { display:none; }
+    section { padding:14px; background:#303030; border-radius:12px; white-space:pre-wrap;
+      overflow:auto; overflow-wrap:anywhere; }
+    #en { flex:1; min-height:90px; font-size:20px; }
+    #vi { margin-top:6px; max-height:15vh; color:#ccc; }
+    section:empty::before { content:'…'; color:#888; }
+    summary { cursor:pointer; }
+    footer { display:flex; justify-content:space-between; align-items:end; gap:10px; }
+    form:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:end; }
+    form small { grid-column:1 / -1; }
+    input { box-sizing:border-box; width:100%; }
+    #signal { color:#f4c373; font-size:13px; }
+    input, select, button { display:block; font:inherit; font-size:14px; padding:9px; border-radius:10px;
+      background:#303030; border:1px solid #626262; }
+    #toggle[hidden] { display:none; }
+    #toggle { padding-inline:18px; border-color:#79f887; color:#79f887; }
+    @media(max-height:560px){ .panel { height:auto; } #en { max-height:35vh; } }
+  `
   document.head.appendChild(style)
+  for (const lang of ['en', 'vi'] as const) {
+    text[lang].textContent = getEntries().map(entry => entry[lang].trim()).filter(Boolean).join(' ')
+    text[lang].scrollTop = text[lang].scrollHeight
+  }
+  return {
+    toggle,
+    requestKey(connect: (key: string) => void) {
+      form.hidden = false
+      form.onsubmit = event => {
+        event.preventDefault()
+        const key = input.value.trim()
+        input.value = ''
+        if (!key || key.startsWith('sk-')) {
+          warning.textContent = 'Enter the Worker relay secret.'
+          return
+        }
+        form.hidden = true
+        connect(key)
+      }
+    },
+    signal(message: string) { signal.textContent = message },
+    settings: () => noise.value as Noise,
+    warn(message: string) { warning.textContent = message },
+    status(kind: Status, message: string, action = '') {
+      status.className = kind
+      status.textContent = message
+      toggle.disabled = !action
+      toggle.hidden = !action
+      toggle.textContent = action || 'Wait…'
+      noise.disabled = kind !== 'paused' && kind !== 'error'
+    },
+    interval() {
+      const fresh = { vi: true, en: true }
+      return (lang: Language, delta: string) => {
+        const el = text[lang]
+        const follow = el.scrollHeight - el.clientHeight - el.scrollTop < 45
+        if (fresh[lang]) {
+          el.append(document.createTextNode(el.hasChildNodes() ? '\n' : ''))
+          fresh[lang] = false
+        }
+        const node = el.lastChild as Text
+        node.appendData(delta)
+        if (follow) el.scrollTop = el.scrollHeight
+      }
+    },
+  }
 }

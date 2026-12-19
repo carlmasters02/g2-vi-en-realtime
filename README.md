@@ -2,7 +2,7 @@
 
 Live Vietnamese → English translation for Even Realities G2 smart glasses.
 
-Audio is captured by the glasses microphone, streamed continuously to OpenAI's realtime translation model through a Cloudflare Worker relay, and rendered as English text in the heads-up display roughly a second behind the speaker. Every session also accumulates a timestamped bilingual transcript you can save afterwards.
+Audio is captured by the glasses microphone, streamed continuously to OpenAI's realtime translation model through a Cloudflare Worker relay, and rendered as English text in the heads-up display as transcript fragments arrive. Every session also accumulates a timestamped bilingual transcript you can save afterwards.
 
 Built because the G2's built-in Translate app doesn't support Vietnamese.
 
@@ -56,7 +56,7 @@ This project is split across two repos because they deploy to entirely different
 | Repo | What it is | Where it runs |
 |---|---|---|
 | `g2-vi-en-realtime` (this one) | The glasses app. Vite + TypeScript, packaged into an `.ehpk` bundle. | Installed on your phone via Even Hub |
-| [`g2-relay`](https://github.com/carlmasters02/g2-relay) | A ~60-line Cloudflare Worker that proxies WebSocket traffic to OpenAI. | Cloudflare's edge, free tier |
+| [`g2-relay`](https://github.com/carlmasters02/g2-relay) | A Cloudflare Worker that proxies WebSocket traffic to OpenAI. | Cloudflare's edge, free tier |
 
 
 You need both. This app will not function without a deployed relay — it has no OpenAI credentials of its own, by design. Set up the relay first.
@@ -69,19 +69,19 @@ A relay solves both problems at once and brings a bonus: the OpenAI key lives in
 
 ## Design notes
 
-**Streaming, not batch.** An earlier version of this project used a batch pipeline: buffer audio locally behind a hand-rolled voice-activity detector, wrap each chunk in a WAV header, POST it for transcription, then translate the resulting text. It worked, but accuracy sat well below what the model was capable of, and latency ran 10–12 seconds.
+The glasses deliver signed 16 kHz mono PCM. A streaming 3:2 interpolator uses a windowed sinc filter and 1.5 ms of lookahead. It combines BLE callbacks into 200 ms frames of 24 kHz PCM16 and sends the remainder on pause. Silence stays in the stream. No client voice detector cuts off syllables.
 
-The problem was the chunk boundaries. Batch transcription needs a complete audio file, so the client has to decide where utterances end. Every threshold is a compromise: cut too eagerly and the model receives fragments too short to establish context; cut too late and the user waits. Vietnamese punishes this especially hard — it's tonal and largely monosyllabic, so a clipped syllable becomes a different word rather than a partial one. Symptoms included whole missing sentences, semantic inversions (a "used to X, but now Y" contrast collapsing into "X, and now more X"), and occasional output in languages nobody had spoken.
+The client requests English, source transcription via `gpt-realtime-whisper` and optional noise reduction. It waits for `session.updated` confirming English before sending any buffered audio. The translation model detects the input language and translates directly from speech. Source transcription provides a useful comparison, but does not condition the translation.
 
-`gpt-realtime-translate` removes the decision entirely. Audio streams continuously — including the silence between phrases — and the model handles its own endpointing with full acoustic context. No VAD, no thresholds, no chunk size. If you are extending this code, resist the urge to add silence gating back; it is precisely what this architecture exists to eliminate.
+The app accepts every transcript delta, including short replies, without guessing which words a speaker meant. The HUD keeps seven whole lines using G2 font metrics. A single writer coalesces pending changes while Bluetooth is busy. The phone keeps the full text.
 
-**Two transcript streams.** The API emits the source-language transcript and the translated transcript as separate event streams, so bilingual capture costs nothing extra. Under the old design it required a second API call per chunk.
+See [the investigation and field checklist](VALIDATION.md) for measurements, reference implementations and limitations.
 
 ## Prerequisites
 
 - Even Realities G2 glasses, paired and on current firmware
 - Even Realities account, used consistently across the phone app and [hub.evenrealities.com](https://hub.evenrealities.com)
-- Node.js v20+ (v22 or v24 recommended)
+- Node.js 24 recommended for builds and tests
 - OpenAI account at usage Tier 1 or higher. The free tier cannot access `gpt-realtime-translate` at all. Tier 1 allows 50 minutes of audio per minute; Tier 2 allows 200.
 - Cloudflare account (free tier) for the relay
 - A way for your phone to reach your dev server during development — see [Development networking](#development-networking)
@@ -107,7 +107,7 @@ npx wrangler deploy
 
 Note the deployed URL — something like `https://g2-relay.carlmasters1031.workers.dev`. You need both that hostname and the relay secret in the next step.
 
-Verify the relay reaches OpenAI before continuing. The relay repo includes a `test.js` for this; a healthy run prints `session.created` followed by `session.updated`.
+The relay repo includes an optional paid smoke test, `npm run smoke`. It sends 200 ms of silence and verifies session setup and finalization.
 
 ### 2. Configure this app
 
@@ -115,17 +115,10 @@ Verify the relay reaches OpenAI before continuing. The relay repo includes a `te
 git clone https://github.com/carlmasters02/g2-vi-en-realtime
 cd g2-vi-en-realtime
 npm install
-cp .env.example .env.local
+npm test
 ```
 
-Edit `.env.local`:
-
-```
-VITE_STT_API_KEY=unused
-VITE_RELAY_SECRET=<the RELAY_SECRET you generated>
-```
-
-`VITE_STT_API_KEY` exists only to satisfy a startup guard inherited from the upstream template. Nothing reads its value — the literal string `unused` is correct. **Do not put an OpenAI key here.** It belongs in the Worker.
+By default the phone prompts for your Worker's `RELAY_SECRET` each launch. To skip this prompt for a private build, copy `.env.example` to `.env.local` and set `VITE_RELAY_SECRET`. This embeds the value in the bundle. Never enter an OpenAI API key in the client.
 
 Then point the app and its manifest at your relay:
 
@@ -144,7 +137,7 @@ The whitelist takes a bare hostname, no scheme:
 
 `evenhub pack` rejects an app that reaches external hosts without declaring them, and it rejects an empty whitelist.
 
-Also set a `package_id` unique to you. The upstream template ships `com.example.evenhubasr`, which may be rejected and will collide with any other app built from the same scaffold.
+Also set a `package_id` unique to you. Keep the existing ID when updating the same private app.
 
 ### 3. Run in development
 
@@ -213,9 +206,13 @@ Launch it from the Even Realities app menu with the glasses on.
 | Double-tap the temple | Exit (system confirmation dialog appears) |
 | Save transcript (companion page) | Share sheet → clipboard → download, first that works |
 
+**Pause before saving** to include the end of the conversation. Wait for Paused. This sends `session.close` and allows up to 15 seconds for final deltas. Force-quitting the WebView can lose pending text. Resume opens a new translation session while keeping the same transcript.
+
+The default noise setting is Across the table (far-field, strength 0.5). When paused, choose Close speaker for a voice close to the mic or Off to compare against untreated audio. The phone also shows the detected source, which may contain other languages.
+
 The glasses show a rolling window of translated English. The companion page — the app's view on your phone — shows the full session, a live entry count, and the save control. You never need to look at it during normal use; it exists for saving transcripts and surfacing errors.
 
-Transcripts are timestamped bilingual pairs, one file per session:
+The export groups nearby text in approximate ten-second blocks. The independent streams can land in adjacent blocks. Either line may be blank.
 
 ```
 [00:14]
@@ -225,7 +222,7 @@ EN: Hello, my name is Duc, I am 22 years old.
 
 Timestamps are session-relative and accumulate past 59 minutes rather than rolling into hours — `[75:04]` is 75 minutes in.
 
-Entries are persisted as they arrive rather than written on exit, because exit events are unreliable — a crash or a Bluetooth drop may produce `ABNORMAL_EXIT_EVENT` or nothing at all.
+In-progress text is included when saving. The app checkpoints to sessionStorage at most twice a second during capture and again on pause and shutdown. A reload in the same tab can recover it. Storage may be unavailable or full.
 
 On saving: WebViews commonly block programmatic downloads, so the save button tries the Web Share API first (hands the file to your system share sheet), falls back to clipboard, and only then attempts a direct download.
 
@@ -233,48 +230,29 @@ On saving: WebViews commonly block programmatic downloads, so the save button tr
 
 | File | Purpose |
 |---|---|
-| `src/main.ts` | App entry. Creates the display container, starts the mic, routes PCM to `stt.ts`, renders snapshots with a 120 ms debounce, handles tap and double-tap. |
-| `src/asr/stt.ts` | The streaming translation client. Resampling, WebSocket lifecycle, event handling, utterance flushing. |
-| `src/asr/transcript.ts` | Session transcript: timestamped bilingual entries, continuous persistence, save/share UI. |
-| `src/asr/filter.ts` | Drops known model filler ("Thank you for watching", `[Music]`, etc.) at utterance boundaries. |
-| `src/ui.ts` | Companion page — status chip, live transcript mirror. |
-| `app.json` | Manifest: `g2-microphone` and `network` permissions, package ID, version. |
-| `.env.example` | Required variable names. Committed; `.env.local` is not. |
+| `src/main.ts` | Bridge, mic, tap events and shutdown |
+| `src/display.ts` | Rolling captions and serialized display writes |
+| `src/asr/audio.ts` | PCM interpolation and 200 ms framing |
+| `src/asr/stt.ts` | Session settings, WebSocket retries, buffering and drain |
+| `src/asr/transcript.ts` | Timed blocks, persistence and export |
+| `src/ui.ts` | Phone controls and bilingual display |
+| `app.json` | Even Hub permissions and app version |
 
 ## Configuration
 
-Most of the old tuning surface is gone — the model handles endpointing. What remains:
-
-**Target language** — `src/asr/stt.ts`, in the `session.update` sent on connect:
-
-```ts
-{ type: 'session.update', session: { audio: { output: { language: 'en' } } } }
-```
-
-This message is not optional. A translation session defaults to Spanish output. If it fails to arrive before the first audio, your first utterance comes back in Spanish. The client buffers it and flushes on socket open specifically to guarantee ordering.
-
-**Display trim** — `src/main.ts` limits rendered text to the last 240 characters, sized for the 576×288 container at the default font. There is no font-size API.
-
-**Render debounce** — 120 ms in `main.ts`. The BLE render queue cannot keep up with per-token writes; lowering this causes visible flicker and dropped frames.
+The hostname in `src/asr/stt.ts` must match the network whitelist in `app.json`. The old `VITE_STT_API_KEY` variable is obsolete. Source and translation events can share a timestamp, so never deduplicate by time. Only unsent frames are queued across reconnects (up to five seconds). Frames already handed to a failed socket may be lost. A warning on the phone indicates possible gaps.
 
 ## Adapting to other languages
 
 The source language is auto-detected, so nothing needs changing to translate from a different language into English.
 
-To translate into a language other than English, change the `language` field in `session.update` to the appropriate code. One session handles one output language; multiple targets require multiple sessions.
-
-The hallucination filter in `src/asr/filter.ts` contains English-specific patterns and would need revisiting for a different target.
+To change the output, update the target and the acknowledgement check in `src/asr/stt.ts`, then revise the UI, export labels, and tests.
 
 ## Security
 
 **No OpenAI key is present in this repo or in the built bundle.** It lives as a Cloudflare secret, accessible only to the Worker.
 
-**The relay secret is in the built bundle.** Vite inlines `VITE_RELAY_SECRET` at build time, so it exists in plaintext inside your `.ehpk`. This is a deliberate trade: that secret grants access only to your relay, not to your OpenAI account, and rotating it takes seconds:
-
-```bash
-npx wrangler secret put RELAY_SECRET   # new value
-# update .env.local, rebuild, repack, re-upload
-```
+The phone prompt keeps the relay key in memory. A build with `VITE_RELAY_SECRET` exposes that value to anyone holding the package. Both paths send the key over WSS in the query string. Avoid logging connection URLs. Rotate a compromised key with `npx wrangler secret put RELAY_SECRET` in the relay repo and update any embedded builds.
 
 Do not remove the secret gate from the Worker. A `workers.dev` URL is publicly reachable; without the gate, anyone who discovers it can stream audio billed to your account.
 
@@ -284,17 +262,13 @@ Set a spend limit on the OpenAI project backing this app, and use a project-scop
 
 ## Troubleshooting
 
-**`beta_api_shape_disabled` error from OpenAI**
-The relay is requesting the retired beta API shape. Remove `'openai-beta.realtime-v1'` from the WebSocket subprotocol array in the Worker. Keep `'realtime'` and the `openai-insecure-api-key.*` entry. The `/v1/realtime/translations` endpoint itself is current — don't change it to `/v1/realtime`, which is the voice-agent endpoint with different semantics.
+**Connection or setup failure**
 
-**First utterance comes back in Spanish**
-`session.update` didn't reach OpenAI before audio started. Confirm the client buffers pre-open messages and flushes them on `open`.
+Check the relay secret, network, key permissions and Worker URL. Check the relay smoke test before changing the client. The old relay can pass the new session settings but still forwards synthesized audio. Deploy the updated Worker to save downlink traffic.
 
-**401 from the relay**
-`VITE_RELAY_SECRET` in `.env.local` doesn't match the Worker's `RELAY_SECRET`. Remember that Vite reads `.env.local` at startup — restart the dev server after editing it.
+**Mic or display failure**
 
-**Nothing appears on the glasses**
-Check the status chip on the companion page; errors surface there rather than on the HUD. Also confirm `g2-microphone` is declared in `app.json` — without it the mic returns silence with no error.
+Check the companion page for errors. Verify the `g2-microphone` permission and Bluetooth connection. Eight seconds without PCM ends capture. The phone also warns on continuous all-zero input. Digital silence may be genuine silence.
 
 **QR scans but the app never loads**
 Network, not code. Test the URL in your phone's browser first: a timeout means firewall or AP isolation, a "Blocked request" message means Vite's `allowedHosts`.
@@ -319,7 +293,7 @@ Expected in some WebViews. The clipboard fallback should engage; if the button t
 
 ## Costs
 
-`gpt-realtime-translate` is billed by audio duration at **$0.034 per minute** — roughly two cents for a half-hour conversation. Cloudflare Workers' free tier is comfortably sufficient for personal use.
+At the [published translation price](https://developers.openai.com/api/docs/models/gpt-realtime-translate) of $0.034 per audio minute, 30 minutes costs $1.02 for translation. Check current pricing for optional source transcription and Worker usage. Silence is streamed while listening.
 
 ## Credits
 

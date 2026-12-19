@@ -6,161 +6,215 @@ import {
   OsEventTypeList,
 } from '@evenrealities/even_hub_sdk'
 import { startSttStream } from './asr/stt'
-import { installTranscriptUi } from './asr/transcript'
-import { mountUi, setStatus, setTranscript } from './ui'
+import { flushStorage, installTranscriptUi, startTranscriptInterval } from './asr/transcript'
+import { Captions, createRenderer } from './display'
+import { mountUi } from './ui'
 
-mountUi()
-
-const API_KEY = import.meta.env.VITE_STT_API_KEY as string
-if (!API_KEY) {
-  setStatus('error', 'VITE_STT_API_KEY not set — copy .env.example to .env.local')
-  console.warn('VITE_STT_API_KEY is not set.')
-}
-
-// Save bar for the session transcript. Mounted before the bridge await so it
-// appears even where the bridge never resolves (plain browser, simulator).
+const ui = mountUi()
 installTranscriptUi()
 
-const bridge = await waitForEvenAppBridge()
-
-const transcript = new TextContainerProperty({
-  xPosition: 0,
-  yPosition: 0,
-  width: 576,
-  height: 288,
-  borderWidth: 0,
-  borderColor: 5,
-  paddingLength: 4,
-  containerID: 1,
-  containerName: 'transcript',
-  content: 'Listening…',
-  isEventCapture: 1,
-})
-
-const created = await bridge.createStartUpPageContainer(
-  new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [transcript] }),
-)
-if (created !== 0) {
-  setStatus('error', `createStartUpPageContainer failed: ${created}`)
-  console.error('Failed to create startup page')
+// Protobuf can omit the zero-valued click type. Only default an existing
+// envelope, otherwise every audio callback would look like a tap.
+function eventTypeOf(envelope?: { eventType?: OsEventTypeList }) {
+  return envelope ? envelope.eventType ?? OsEventTypeList.CLICK_EVENT : null
 }
 
-let lastRender = ''
-let renderTimer: number | null = null
-let currentContent = 'Listening…'
-
-function scheduleGlassesRender() {
-  if (renderTimer !== null) return
-  renderTimer = window.setTimeout(async () => {
-    renderTimer = null
-    if (currentContent === lastRender) return
-    lastRender = currentContent
-    await bridge.textContainerUpgrade(
-      new TextContainerUpgrade({
-        containerID: 1,
-        containerName: 'transcript',
-        content: currentContent,
-      }),
-    )
-  }, 120) // debounce display writes — BLE render queue is slow
-}
-
-// The default stt.ts is a blank stub that throws. Catch the throw so the UI
-// surfaces the "configure stt.ts" error chip instead of hanging on "Connecting…".
-let stt: ReturnType<typeof startSttStream> | null = null
-try {
-  stt = startSttStream(
-    API_KEY,
-    ({ finalText, interimText }) => {
-      const combined = (finalText + interimText).trim()
-      // 240 chars is a rough fit for the 576x288 text container at default font.
-      currentContent = combined ? combined.slice(-240) : 'Listening…'
-      setTranscript(finalText, interimText)
-      scheduleGlassesRender()
-    },
-    err => {
-      setStatus('error', `STT error: ${(err as Error)?.message ?? err}`)
-      console.error('STT error:', err)
-    },
+async function run() {
+  const bridge = await waitForEvenAppBridge()
+  const container = { containerID: 1, containerName: 'transcript' }
+  const transcript = new TextContainerProperty({
+    ...container,
+    xPosition: 0, yPosition: 0, width: 576, height: 288,
+    borderWidth: 0, borderColor: 5, paddingLength: 4,
+    content: 'Connecting…', isEventCapture: 1,
+  })
+  const created = await bridge.createStartUpPageContainer(
+    new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [transcript] }),
   )
-} catch (err) {
-  setStatus('error', (err as Error)?.message ?? 'STT startup failed')
-  console.error('STT startup failed:', err)
-}
+  if (created !== 0) throw new Error('Cannot create display (' + created + ')')
 
-let micOn = false
-if (stt) {
-  await bridge.audioControl(true)
-  micOn = true
-  setStatus('listening', 'Microphone live · tap to pause · double-tap to exit')
-}
-
-// Tap toggles capture. `audioControl(false)` stops the host pushing PCM, so no
-// further frames reach `sendPcm`; the STT client itself is left open. If your
-// provider closes an idle stream, tear it down here and reopen it on resume.
-// No-ops until stt.ts is wired up — there is no capture to pause.
-function toggleMic() {
-  if (!stt) return
-  micOn = !micOn
-  bridge.audioControl(micOn)
-  currentContent = micOn ? 'Listening…' : 'Paused'
-  scheduleGlassesRender()
-  setStatus(
-    micOn ? 'listening' : 'paused',
-    micOn ? 'Microphone live · tap to pause · double-tap to exit' : 'Paused · tap to resume · double-tap to exit',
+  const display = createRenderer(
+    content => bridge.textContainerUpgrade(new TextContainerUpgrade({ ...container, content })),
+    () => ui.warn('Display updates failed. Check the Bluetooth connection.'),
   )
-}
 
-let cleanedUp = false
-function cleanup() {
-  if (cleanedUp) return
-  cleanedUp = true
-  bridge.audioControl(false)
-  stt?.close()
-  unsubscribe()
-}
+  let secret: string = import.meta.env.VITE_RELAY_SECRET || ''
+  let stream: ReturnType<typeof startSttStream> | undefined
+  let accepting = false
+  let micReady = false
+  let connected = false
+  let stopping = false
+  let disposed = false
+  let watchdog: ReturnType<typeof setTimeout> | undefined
+  let micTask = Promise.resolve()
+  let failure = ''
+  let lastCaption = ''
 
-// Reads the event type out of one envelope.
-//
-// CLICK_EVENT is 0, and protobuf omits zero-value fields on the wire, so a
-// single tap arrives as an envelope whose `eventType` is `undefined`. The
-// default has to be resolved INSIDE the envelope check. Writing
-// `event.sysEvent?.eventType ?? OsEventTypeList.CLICK_EVENT` instead would
-// read CLICK on events that carry no `sysEvent` at all — and in this template
-// that means every incoming audio frame would fire the tap handler.
-function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeList | null {
-  if (!envelope) return null
-  return envelope.eventType ?? OsEventTypeList.CLICK_EVENT
-}
-
-// Event routing, critical details:
-//   • Taps/double-taps/lifecycle come through `event.sysEvent`.
-//     Audio PCM frames come through `event.audioEvent` — separate branch.
-//   • Double-tap → `shutDownPageContainer(1)` is a root-level check: it
-//     must fire no matter which envelope the event arrives in, so users
-//     can always exit the app. System exit confirmation dialog appears;
-//     SYSTEM_EXIT_EVENT fires on confirm and we clean up there.
-//   • Check DOUBLE_CLICK_EVENT before CLICK_EVENT.
-const unsubscribe = bridge.onEvenHubEvent(event => {
-  const pcm = event.audioEvent?.audioPcm
-  if (pcm) stt?.sendPcm(pcm)
-
-  const sysType = eventTypeOf(event.sysEvent)
-  const textType = eventTypeOf(event.textEvent)
-
-  if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-    bridge.shutDownPageContainer(1)
-    return
+  function listening() {
+    if (!accepting || !connected || !micReady) return
+    ui.status('listening', 'Listening · tap the temple to pause', 'Pause')
+    display.render(lastCaption || 'Listening…')
   }
 
-  if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
-    toggleMic()
-    return
+  function stopMic() {
+    accepting = false
+    clearTimeout(watchdog)
+    micTask = micTask.then(async () => {
+      try {
+        if (await bridge.audioControl(false)) return
+      } catch {
+        // Warn even if the host did not return a result.
+      }
+      ui.warn('Could not confirm microphone shutdown. Exit the app to stop the mic.')
+    })
   }
 
-  if (sysType === OsEventTypeList.SYSTEM_EXIT_EVENT || sysType === OsEventTypeList.ABNORMAL_EXIT_EVENT) {
-    cleanup()
+  function pause(reason = '') {
+    if (!stream || stopping) return
+    stopping = true
+    failure = reason
+    stopMic()
+    display.render(lastCaption ? lastCaption + '\nPaused' : 'Paused')
+    ui.status('connecting', 'Finishing translation…')
+    flushStorage()
+    stream.close()
   }
-})
 
-window.addEventListener('beforeunload', cleanup)
+  function start() {
+    if (disposed || stopping || stream) return
+    let append = ui.interval()
+    const record = startTranscriptInterval()
+    let captions = new Captions()
+    connected = micReady = false
+    failure = ''
+    ui.warn('')
+    lastCaption = ''
+    ui.signal('')
+    if (secret.startsWith('sk-')) {
+      ui.status('error', 'Remove the API key from the client and rotate it.')
+      display.render('Invalid relay key')
+      return
+    }
+    if (!secret) {
+      ui.status('paused', 'Enter the relay key on your phone.')
+      display.render('Enter relay key on phone')
+      ui.requestKey(key => {
+        secret = key
+        start()
+      })
+      return
+    }
+    stream = startSttStream({
+      secret,
+      noise: ui.settings(),
+      onState(state) {
+        connected = state === 'ready'
+        if (connected) return listening()
+        if (state === 'reconnecting') {
+          captions = new Captions()
+          append = ui.interval()
+          lastCaption = ''
+          ui.warn('Connection interrupted. Some speech may be missing.')
+        }
+        const label = state === 'connecting' ? 'Connecting…' : 'Reconnecting…'
+        ui.status('connecting', label, 'Pause')
+        display.render(label)
+      },
+      onText(lang, delta, elapsedMs) {
+        record(lang, delta, elapsedMs)
+        append(lang, delta)
+        if (lang === 'en') {
+          lastCaption = captions.append(delta)
+          if (lastCaption && accepting) display.render(lastCaption)
+        }
+      },
+      async onEnd(error) {
+        if (accepting) stopMic()
+        stopping = true
+        stream = undefined
+        flushStorage()
+        await micTask
+        if (disposed) return
+        stopping = false
+        if (failure || error) {
+          if (!import.meta.env.VITE_RELAY_SECRET && error) secret = ''
+          ui.status('error', failure || error || 'Translation stopped', 'Retry')
+          display.render('Translation stopped · tap to retry')
+        } else {
+          ui.status('paused', 'Paused · tap the temple to resume', 'Resume')
+          display.render(lastCaption ? lastCaption + '\nPaused' : 'Paused')
+        }
+      },
+    })
+
+    // Subscribe before enabling the mic. Some hosts deliver PCM before
+    // audioControl resolves, or send a few more callbacks after pause.
+    accepting = true
+    let lastPcm = performance.now()
+    let lastSignal = lastPcm
+    let silent = false
+    function checkAudio() {
+      if (!accepting) return
+      if (performance.now() - lastPcm >= 8000) return pause('No mic audio. Check glasses and permissions.')
+      const flat = performance.now() - lastSignal >= 6000
+      if (flat !== silent) {
+        silent = flat
+        ui.signal(flat ? 'Mic is sending digital silence. Check permissions or Bluetooth.' : '')
+      }
+      watchdog = setTimeout(checkAudio, 2000)
+    }
+    checkAudio()
+    received = pcm => {
+      if (!accepting || !pcm.length) return
+      lastPcm = performance.now()
+      if (pcm.some(byte => byte !== 0)) lastSignal = lastPcm
+      stream?.sendPcm(pcm)
+    }
+    micTask = micTask.then(async () => {
+      if (!accepting) return
+      try {
+        if (!await bridge.audioControl(true)) throw new Error()
+        micReady = true
+        listening()
+      } catch {
+        pause('Cannot start the G2 microphone. Check permissions.')
+      }
+    })
+  }
+
+  function toggle() {
+    if (disposed || stopping) return
+    if (stream) pause()
+    else start()
+  }
+
+  function cleanup() {
+    if (disposed) return
+    disposed = true
+    pause()
+    display.stop()
+    unsubscribe()
+    flushStorage()
+  }
+
+  let received: (pcm: Uint8Array) => void = () => {}
+  const unsubscribe = bridge.onEvenHubEvent(event => {
+    const sys = eventTypeOf(event.sysEvent)
+    const text = eventTypeOf(event.textEvent)
+    if (sys === OsEventTypeList.SYSTEM_EXIT_EVENT || sys === OsEventTypeList.ABNORMAL_EXIT_EVENT) {
+      cleanup()
+    } else if (sys === OsEventTypeList.DOUBLE_CLICK_EVENT || text === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      void bridge.shutDownPageContainer(1)
+    } else if (sys === OsEventTypeList.CLICK_EVENT || text === OsEventTypeList.CLICK_EVENT) {
+      toggle()
+    } else if (event.audioEvent) {
+      received(event.audioEvent.audioPcm)
+    }
+  })
+  window.addEventListener('pagehide', cleanup)
+  window.addEventListener('beforeunload', cleanup)
+  ui.toggle.onclick = toggle
+  start()
+}
+
+run().catch(err => ui.status('error', err instanceof Error ? err.message : 'Even Hub startup failed'))
