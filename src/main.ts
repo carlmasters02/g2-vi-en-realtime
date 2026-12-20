@@ -38,7 +38,20 @@ async function run() {
     () => ui.warn('Display updates failed. Check the Bluetooth connection.'),
   )
 
-  let secret: string = import.meta.env.VITE_RELAY_SECRET || ''
+  const keyName = 'com.cmasters.vitranslatert.relay'
+  const embedded = import.meta.env.VITE_RELAY_SECRET
+  let secret: string = embedded || ''
+  let remember = false
+  let saving = Promise.resolve()
+  let clearing = false
+  if (!embedded) {
+    try {
+      const stored = await bridge.getLocalStorage(keyName)
+      if (typeof stored === 'string') secret = stored.trim()
+    } catch {
+      // Storage can be unavailable. Manual entry still works.
+    }
+  }
   let stream: ReturnType<typeof startSttStream> | undefined
   let accepting = false
   let micReady = false
@@ -81,7 +94,8 @@ async function run() {
   }
 
   function start() {
-    if (disposed || stopping || stream) return
+    if (disposed || stopping || stream || clearing) return
+    ui.forget.hidden = true
     let append = ui.interval()
     const record = startTranscriptInterval()
     let captions = new Captions()
@@ -98,7 +112,8 @@ async function run() {
     if (!secret) {
       ui.status('paused', 'Enter the relay key on your phone.')
       display.render('Enter relay key on phone')
-      ui.requestKey(key => {
+      ui.requestKey((key, persist) => {
+        remember = persist
         secret = key
         start()
       })
@@ -109,7 +124,17 @@ async function run() {
       noise: ui.settings(),
       onState(state) {
         connected = state === 'ready'
-        if (connected) return listening()
+        if (connected) {
+          if (remember) {
+            remember = false
+            saving = bridge.setLocalStorage(keyName, secret).then(ok => {
+              if (!ok) ui.warn('Could not save key on this phone.')
+            }).catch(() => ui.warn('Could not save key on this phone.'))
+          }
+          if (!accepting) startMic()
+          else listening()
+          return
+        }
         if (state === 'reconnecting') {
           captions = new Captions()
           append = ui.interval()
@@ -136,8 +161,8 @@ async function run() {
         await micTask
         if (disposed) return
         stopping = false
+        ui.forget.hidden = !!embedded
         if (failure || error) {
-          if (!import.meta.env.VITE_RELAY_SECRET && error) secret = ''
           ui.status('error', failure || error || 'Translation stopped', 'Retry')
           display.render('Translation stopped · tap to retry')
         } else {
@@ -147,6 +172,10 @@ async function run() {
       },
     })
 
+  }
+
+  // Start only after the relay acknowledges the translation settings.
+  function startMic() {
     // Subscribe before enabling the mic. Some hosts deliver PCM before
     // audioControl resolves, or send a few more callbacks after pause.
     accepting = true
@@ -213,6 +242,22 @@ async function run() {
   })
   window.addEventListener('pagehide', cleanup)
   window.addEventListener('beforeunload', cleanup)
+  ui.forget.onclick = async () => {
+    if (stream || stopping || clearing || embedded) return
+    clearing = true
+    await saving
+    let cleared = false
+    try {
+      cleared = await bridge.setLocalStorage(keyName, '')
+    } catch {
+      // Report below so a failed erase is visible.
+    }
+    remember = false
+    secret = ''
+    clearing = false
+    start()
+    if (!cleared) ui.warn('Could not confirm removal of the saved key.')
+  }
   ui.toggle.onclick = toggle
   start()
 }

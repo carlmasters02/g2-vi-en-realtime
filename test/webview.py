@@ -12,6 +12,11 @@ window.flutter_inappwebview = {
   async callHandler(name, payload) {
     const call = JSON.parse(payload)
     calls.push(call)
+    if (call.method === 'getLocalStorage') return localStorage.getItem(call.data.key) || ''
+    if (call.method === 'setLocalStorage') {
+      localStorage.setItem(call.data.key, call.data.value)
+      return true
+    }
     if (call.method === 'createStartUpPageContainer') return 0
     if (call.method === 'audioControl' && call.data.isOpen && window.denyMic) return false
     return true
@@ -34,7 +39,7 @@ window.WebSocket = class {
     const m = JSON.parse(data)
     sent.push(m)
     if (m.type === 'session.update') {
-      setTimeout(() => this.msg({type:'session.updated', session:m.session}), 20)
+      setTimeout(() => this.msg({type:'session.updated', session:m.session}), window.delay || 20)
     }
     if (m.type === 'session.close') {
       setTimeout(() => {
@@ -66,9 +71,14 @@ with sync_playwright() as playwright:
     page.add_init_script(HOST)
     page.set_default_timeout(5000)
     page.goto('https://test.invalid/')
-    page.locator('input').fill('fixture')
+    page.evaluate("window.delay = 5500")
+    page.locator('input[type=password]').fill('fixture')
+    page.locator('#remember').check()
     page.locator('form button').click()
+    page.wait_for_timeout(5100)
+    assert page.evaluate("!calls.some(c => c.method === 'audioControl')")
     page.wait_for_selector('#status.listening')
+    page.evaluate("window.delay = 20")
     page.evaluate("""() => {
       for (let i = 0; i < 50; i++) glasses('audioEvent', {audioPcm:Array(640).fill(16)})
       for (const delta of ['No.', ' Okay.', ' Thank', ' you.']) {
@@ -92,8 +102,14 @@ with sync_playwright() as playwright:
     page.wait_for_function("calls.some(c => c.method === 'shutDownPageContainer')")
     assert page.evaluate("sent.filter(m => m.type === 'session.close').length") == 2
     page.reload()
+    page.wait_for_selector('#status.listening')
+    page.locator('#toggle').click()
+    page.wait_for_selector('#status.paused')
+    page.locator('#forget').click()
+    page.wait_for_selector('form')
+    page.reload()
     page.evaluate("window.denyMic = true")
-    page.locator('input').fill('fixture')
+    page.locator('input[type=password]').fill('fixture')
     page.locator('form button').click()
     page.wait_for_selector('#status.error')
     assert 'microphone' in page.locator('#status').inner_text()

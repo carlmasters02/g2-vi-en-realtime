@@ -66,10 +66,10 @@ export function startSttStream(options: Options) {
     options.onEnd(error)
   }
 
-  function reconnect() {
+  function reconnect(reason = ready ? 'Translation interrupted' : 'Relay unavailable. Check network and relay key.') {
     detach()
     if (closing) return end('Disconnected before final translation')
-    if (retries >= RETRY_MS.length) return end('Relay unavailable. Check network and relay key.')
+    if (retries >= RETRY_MS.length) return end(reason)
     options.onState('reconnecting')
     timer = setTimeout(connect, RETRY_MS[retries++])
   }
@@ -106,7 +106,9 @@ export function startSttStream(options: Options) {
 
   function append(frame: Uint8Array) {
     if (ended) return
-    if (pending.length >= MAX_PENDING) return end('Network too slow. Audio queue full.')
+    // Keep a bounded rolling window through an outage. Reconnect already
+    // warns of possible gaps. Never kill the next connection for stale audio.
+    if (pending.length >= MAX_PENDING) pending.shift()
     const encoded = btoa(String.fromCharCode(...frame))
     pending.push({
       json: JSON.stringify({ type: 'session.input_audio_buffer.append', audio: encoded }),
@@ -125,9 +127,12 @@ export function startSttStream(options: Options) {
       return
     }
     socket = ws
-    timer = setTimeout(reconnect, 8000)
+    timer = setTimeout(() => reconnect('Relay connection timed out'), 12000)
     ws.onopen = () => {
-      if (socket === ws) send(JSON.stringify(sessionUpdate(options.noise)))
+      if (socket !== ws) return
+      clearTimeout(timer)
+      timer = setTimeout(() => reconnect('Translation setup timed out'), 10000)
+      send(JSON.stringify(sessionUpdate(options.noise)))
     }
     ws.onerror = ws.onclose = () => {
       if (socket === ws) reconnect()

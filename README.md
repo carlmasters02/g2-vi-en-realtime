@@ -118,7 +118,7 @@ npm install
 npm test
 ```
 
-By default the phone prompts for your Worker's `RELAY_SECRET` each launch. To skip this prompt for a private build, copy `.env.example` to `.env.local` and set `VITE_RELAY_SECRET`. This embeds the value in the bundle. Never enter an OpenAI API key in the client.
+By default the phone prompts for your Worker's `RELAY_SECRET` on launch. Check **Remember on this phone** to save it after a successful connection and start automatically next time. Pause or wait for a connection error to use **Forget / change relay key**. To embed it for a private build, copy `.env.example` to `.env.local` and set `VITE_RELAY_SECRET`. This embeds the value in the bundle. Never enter an OpenAI API key in the client.
 
 Then point the app and its manifest at your relay:
 
@@ -240,7 +240,7 @@ On saving: WebViews commonly block programmatic downloads, so the save button tr
 
 ## Configuration
 
-The hostname in `src/asr/stt.ts` must match the network whitelist in `app.json`. The old `VITE_STT_API_KEY` variable is obsolete. Source and translation events can share a timestamp, so never deduplicate by time. Only unsent frames are queued across reconnects (up to five seconds). Frames already handed to a failed socket may be lost. A warning on the phone indicates possible gaps.
+The hostname in `src/asr/stt.ts` must match the network whitelist in `app.json`. The old `VITE_STT_API_KEY` variable is obsolete. Source and translation events can share a timestamp, so never deduplicate by time. Wait for Listening before speaking. Capture begins after English output is confirmed. Reconnects retain the most recent five seconds of unsent audio and discard older frames. Frames already handed to a failed socket may be lost. A warning on the phone indicates possible gaps.
 
 ## Adapting to other languages
 
@@ -252,7 +252,7 @@ To change the output, update the target and the acknowledgement check in `src/as
 
 **No OpenAI key is present in this repo or in the built bundle.** It lives as a Cloudflare secret, accessible only to the Worker.
 
-The phone prompt keeps the relay key in memory. A build with `VITE_RELAY_SECRET` exposes that value to anyone holding the package. Both paths send the key over WSS in the query string. Avoid logging connection URLs. Rotate a compromised key with `npx wrangler secret put RELAY_SECRET` in the relay repo and update any embedded builds.
+The phone keeps the relay key in memory unless you opt into Even Hub local storage. Treat that storage as plaintext. Only save on a trusted phone. A build with `VITE_RELAY_SECRET` exposes that value to anyone holding the package. Both paths send the key over WSS in the query string. Avoid logging connection URLs. Rotate a compromised key with `npx wrangler secret put RELAY_SECRET` in the relay repo and update any embedded builds.
 
 Do not remove the secret gate from the Worker. A `workers.dev` URL is publicly reachable; without the gate, anyone who discovers it can stream audio billed to your account.
 

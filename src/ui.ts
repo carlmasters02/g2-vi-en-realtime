@@ -16,13 +16,15 @@ export function mountUi() {
           <input type="password" required autocomplete="off" spellcheck="false">
         </label>
         <button type="submit">Connect</button>
-        <small>Use your Worker relay secret, never an OpenAI key. Kept in memory until you leave.</small>
+        <small>Use your Worker relay secret, never an OpenAI key. </small>
+        <label class="remember"><input id="remember" type="checkbox"> Remember on this phone (local app storage)</label>
       </form>
       <section id="en" lang="en" aria-label="English translation"></section>
       <details open>
         <summary>Source transcript</summary>
         <section id="vi" lang="vi"></section>
       </details>
+      <button id="forget" hidden type="button">Forget / change relay key</button>
       <div id="signal" role="status"></div>
       <div id="warning" role="alert"></div>
       <footer>
@@ -42,7 +44,9 @@ export function mountUi() {
   const noise = app.querySelector<HTMLSelectElement>('#noise')!
   const signal = app.querySelector<HTMLElement>('#signal')!
   const form = app.querySelector('form')!
-  const input = form.querySelector('input')!
+  const input = form.querySelector<HTMLInputElement>('input[type=password]')!
+  const remember = form.querySelector<HTMLInputElement>('#remember')!
+  const forget = app.querySelector<HTMLButtonElement>('#forget')!
   const warning = app.querySelector<HTMLElement>('#warning')!
   const text = { vi: app.querySelector<HTMLElement>('#vi')!, en: app.querySelector<HTMLElement>('#en')! }
   const style = document.createElement('style')
@@ -65,7 +69,10 @@ export function mountUi() {
     summary { cursor:pointer; }
     footer { display:flex; justify-content:space-between; align-items:end; gap:10px; }
     form:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:end; }
-    form small { grid-column:1 / -1; }
+    #forget[hidden] { display:none; }
+    .remember { display:flex; gap:8px; align-items:center; }
+    #remember { width:auto; }
+    form small, .remember { grid-column:1 / -1; }
     input { box-sizing:border-box; width:100%; }
     #signal { color:#f4c373; font-size:13px; }
     input, select, button { display:block; font:inherit; font-size:14px; padding:9px; border-radius:10px;
@@ -81,7 +88,8 @@ export function mountUi() {
   }
   return {
     toggle,
-    requestKey(connect: (key: string) => void) {
+    forget,
+    requestKey(connect: (key: string, remember: boolean) => void) {
       form.hidden = false
       form.onsubmit = event => {
         event.preventDefault()
@@ -92,7 +100,7 @@ export function mountUi() {
           return
         }
         form.hidden = true
-        connect(key)
+        connect(key, remember.checked)
       }
     },
     signal(message: string) { signal.textContent = message },

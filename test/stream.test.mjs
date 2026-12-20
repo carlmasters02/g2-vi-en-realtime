@@ -102,12 +102,21 @@ test('closing while connecting sends the last fragment before close and times ou
   assert.match(ended[0], /timed out/)
 })
 
-test('bounds a stalled connection and terminates on explicit API error', async t => {
-  const { ws, client, ended } = await run(t)
-  client.sendPcm(new Uint8Array(200000))
-  assert.match(ended[0], /queue full/)
-  ws.receive({ type: 'error' })
-  assert.equal(ended.length, 1)
+test('a long reconnect keeps the latest five seconds and recovers', async t => {
+  const { ws, client, ended, sockets } = await run(t)
+  ws.open()
+  ws.receive(updated)
+  ws.onerror()
+  client.sendPcm(new Uint8Array(64000).fill(3))
+  client.sendPcm(new Uint8Array(160100))
+  t.mock.timers.tick(6000)
+  sockets[1].open()
+  sockets[1].receive(updated)
+  assert.equal(sockets[1].sent.length, 26)
+  assert.equal(Buffer.from(sockets[1].sent[1].audio, 'base64')[100], 0)
+  assert.equal(ended.length, 0)
+  client.close()
+  sockets[1].receive({ type: 'session.closed' })
 })
 
 test('API rejection stops capture without blindly retrying', async t => {
