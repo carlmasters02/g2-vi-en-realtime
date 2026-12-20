@@ -13,7 +13,7 @@ async function run(t) {
     static OPEN = 1
     bufferedAmount = 0
     sent = []
-    constructor(url) { this.url = url; sockets.push(this) }
+    constructor(url) { this.url = new URL(url); sockets.push(this) }
     send(json) { this.sent.push(JSON.parse(json)) }
     open() { this.readyState = 1; this.onopen() }
     receive(msg) { this.onmessage({ data: JSON.stringify(msg) }) }

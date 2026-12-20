@@ -6,6 +6,7 @@ export type Language = 'vi' | 'en'
 interface Options {
   secret: string
   noise: Noise
+  onProgress?(message: string): void
   onState(state: 'connecting' | 'ready' | 'reconnecting'): void
   onText(language: Language, delta: string, elapsedMs: number): void
   onEnd(error?: string): void
@@ -121,21 +122,28 @@ export function startSttStream(options: Options) {
     if (ended) return
     let ws: WebSocket
     try {
-      ws = new WebSocket(url)
+      options.onProgress?.('Opening relay · attempt ' + (retries + 1) + ' of 4')
+      ws = new WebSocket(url.href)
     } catch {
       end('Cannot open relay. Check the network whitelist.')
       return
     }
     socket = ws
     timer = setTimeout(() => reconnect('Relay connection timed out'), 12000)
+    let opened = false
     ws.onopen = () => {
       if (socket !== ws) return
       clearTimeout(timer)
+      opened = true
+      options.onProgress?.('Relay connected · waiting for English setup…')
       timer = setTimeout(() => reconnect('Translation setup timed out'), 10000)
       send(JSON.stringify(sessionUpdate(options.noise)))
     }
     ws.onerror = ws.onclose = () => {
-      if (socket === ws) reconnect()
+      if (socket !== ws) return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return reconnect('Phone offline')
+      if (opened && !ready) return reconnect('Relay connected but translation setup closed')
+      reconnect()
     }
     ws.onmessage = event => {
       if (socket !== ws) return

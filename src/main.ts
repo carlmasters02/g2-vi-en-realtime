@@ -122,6 +122,9 @@ async function run() {
     stream = startSttStream({
       secret,
       noise: ui.settings(),
+      onProgress(message) {
+        if (!stopping) ui.status('connecting', message, 'Pause')
+      },
       onState(state) {
         connected = state === 'ready'
         if (connected) {
@@ -178,6 +181,7 @@ async function run() {
   function startMic() {
     // Subscribe before enabling the mic. Some hosts deliver PCM before
     // audioControl resolves, or send a few more callbacks after pause.
+    ui.status('connecting', 'English ready · starting G2 mic…', 'Pause')
     accepting = true
     let lastPcm = performance.now()
     let lastSignal = lastPcm

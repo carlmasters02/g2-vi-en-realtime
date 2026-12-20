@@ -1,3 +1,4 @@
+import { version } from '../app.json'
 import type { Noise, Language } from './asr/stt.ts'
 import { getEntries } from './asr/transcript.ts'
 
@@ -8,7 +9,7 @@ export function mountUi() {
   app.innerHTML = `
     <main class="panel">
       <header>
-        <h1>Vietnamese → English</h1>
+        <h1>Vietnamese → English <small>v${version}</small></h1>
         <div id="status" role="status" class="connecting">Connecting…</div>
       </header>
       <form hidden>
